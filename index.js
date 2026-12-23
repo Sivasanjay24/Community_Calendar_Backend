@@ -1,86 +1,65 @@
-const express = require("express");
-const dotenv = require("dotenv");
+require('dotenv').config();
+const express = require('express');
 const cors = require('cors');
+const mongoose = require('mongoose');
+const Details = require('./model/details');
+const { login, loginLimit, requireAdmin } = require('./auth');
+
+for (const name of ['MONGO_URL', 'ADMIN_PASSWORD', 'JWT_SECRET']) {
+  if (!process.env[name]) {
+    console.error(`Missing environment variable: ${name}`);
+    process.exit(1);
+  }
+}
+
 const app = express();
-app.use(cors());
-dotenv.config();
-const Details = require("./model/details");
-const mdb = require("mongoose");
-const MONGO_URL = process.env.MONGO_URL;
-app.use(express.json());
-mdb
-  .connect(MONGO_URL)
-  .then(() => console.log("Connected to MongoDB"))
-  .catch((err) => {
-    console.log("Failed", err);
-  });
-app.get("/", (req, res) => {
-  res.send("<h1>Welcome to Backend</h1>");
-});
-const port = 3001;
-app.listen(port, () => console.log(`Server is running on port: ${port}`));
+app.set('trust proxy', 1); // Render sits behind a proxy; needed for per-visitor rate limits
+app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
+app.use(express.json({ limit: '20kb' }));
 
+app.get('/', (req, res) => res.send('<h1>Welcome to Backend</h1>'));
+app.post('/admin/login', loginLimit, login);
 
-app.post("/details", async (req, res) => {
+app.post('/details', async (req, res) => {
   try {
     const { Title, Date, Description, Category } = req.body;
-    const details = new Details({
-      Title,
-      Date,
-      Description,
-      Category,
-      status: 'pending', 
-    });
-    await details.save();
-    console.log("Details Stored");
-    res.status(201).json({ message: "Details Updated", isStored: true });
-  } catch (error) {
-    console.log("Error", error);
-    res.status(400).json({ message: "Details Update failed", isStored: false });
-  }
-});
-
-app.get('/details', async (req, res) => {
-  try {
-    const events = await Details.find({ status: 'approved' }); 
-    res.json(events);
+    await Details.create({ Title, Date, Description, Category, status: 'pending' });
+    res.status(201).json({ message: 'Details Updated', isStored: true });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err.message);
+    res.status(400).json({ message: 'Details Update failed', isStored: false });
   }
 });
 
-
-app.get('/details/pending', async (req, res) => {
+const list = (status) => async (req, res) => {
   try {
-    const events = await Details.find({ status: 'pending' });
-    res.json(events);
+    res.json(await Details.find({ status }));
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err.message);
+    res.status(500).json({ message: 'Could not load events' });
   }
-});
+};
 
-app.put('/details/:id/approve', async (req, res) => {
+const review = (status) => async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Event not found' });
   try {
-    const event = await Details.findByIdAndUpdate(
-      req.params.id,
-      { status: 'approved' },
-      { new: true }
-    );
+    const event = await Details.findByIdAndUpdate(req.params.id, { status }, { new: true });
+    if (!event) return res.status(404).json({ message: 'Event not found' });
     res.json(event);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error(err.message);
+    res.status(500).json({ message: 'Could not update the event' });
   }
-});
+};
 
-app.put('/details/:id/reject', async (req, res) => {
-  try {
-    const event = await Details.findByIdAndUpdate(
-      req.params.id,
-      { status: 'rejected' },
-      { new: true }
-    );
-    res.json(event);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
+app.get('/details', list('approved'));
+app.get('/details/pending', requireAdmin, list('pending'));
+app.put('/details/:id/approve', requireAdmin, review('approved'));
+app.put('/details/:id/reject', requireAdmin, review('rejected'));
+
+mongoose.connect(process.env.MONGO_URL)
+  .then(() => console.log('Connected to MongoDB'))
+  .catch((err) => console.error('MongoDB connection failed:', err.message));
+
+const port = process.env.PORT || 3001;
+app.listen(port, () => console.log(`Server is running on port: ${port}`));
